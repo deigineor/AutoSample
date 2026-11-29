@@ -18,10 +18,12 @@ def peak(x: np.ndarray) -> float:
     return float(np.abs(x).max()) if x.size else 0.0
 
 
-def process(raw: np.ndarray, sr: int, s: Settings, on_frame: int, off_frame: int):
-    """Returns (processed audio, info dict with loop/noteoff/peak/start)."""
+def process(raw: np.ndarray, sr: int, s: Settings, on_frame: int, off_frame: int, fx=None):
+    """Returns (processed audio, info dict with loop/noteoff/peak/start/fx_warnings).
+    fx: optional callable (x, sr) -> (y, warnings), the plugin chain; it runs on the whole take
+    (pre-roll included, which adaptive noise reducers use to learn the noise) before trimming."""
     x = np.array(raw, dtype=np.float32, copy=True)
-    info = {"loop": None, "noteoff": off_frame, "start": 0}
+    info = {"loop": None, "noteoff": off_frame, "start": 0, "fx_warnings": []}
     if x.shape[0] == 0:
         info["peak"] = info["raw_peak"] = 0.0
         return x, info
@@ -30,6 +32,10 @@ def process(raw: np.ndarray, sr: int, s: Settings, on_frame: int, off_frame: int
         # estimate DC from the pre-roll (silence before the note) if present, otherwise from the whole take
         ref = x[: max(on_frame - 64, 0)]
         x -= (ref if len(ref) > 256 else x).mean(axis=0)
+
+    if fx is not None:
+        x, info["fx_warnings"] = fx(x, sr)
+        x = np.ascontiguousarray(x, dtype=np.float32)
 
     env = np.abs(x).max(axis=1)
     n = len(x)

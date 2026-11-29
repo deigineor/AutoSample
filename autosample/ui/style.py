@@ -105,6 +105,12 @@ QTableWidget {{
     gridline-color: transparent; selection-background-color: {ACCENT_DIM}; selection-color: #ffffff;
 }}
 QTableWidget::item {{ padding: 2px 6px; border: none; }}
+QTreeWidget {{
+    background: {PANEL}; alternate-background-color: #1d2128; border: 1px solid {BORDER}; border-radius: 8px;
+    selection-background-color: {ACCENT_DIM}; selection-color: #ffffff; outline: 0;
+}}
+QTreeWidget::item {{ padding: 3px 4px; border: none; }}
+QTreeWidget::item:selected {{ background: {ACCENT_DIM}; }}
 QHeaderView::section {{
     background: {PANEL}; color: {MUTED}; border: none; border-bottom: 1px solid {BORDER};
     padding: 6px; font-weight: 600; font-size: 9pt;

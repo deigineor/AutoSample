@@ -1,8 +1,13 @@
 """AutoSample — automatic sampling of hardware synthesizers."""
 import sys
 
+if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--scan-plugins":
+    # plugin scanner child process (see autosample/plugins.py): no Qt, no window
+    from autosample.plugins import worker_main
+    worker_main(sys.argv[2], sys.argv[3])
+
 from PySide6.QtCore import QTimer
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtGui import QColor, QIcon, QPalette
 from PySide6.QtWidgets import QApplication
 
 from autosample import i18n
@@ -15,6 +20,14 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("AutoSample")
     app.setStyle("Fusion")
+    icon = QIcon()
+    for name in ("app-small.png", "app.png"):
+        icon.addFile(f"{style.ICONS}/{name}")
+    app.setWindowIcon(icon)
+    if sys.platform == "win32":
+        # own taskbar identity, otherwise Windows groups the window under python.exe and shows its icon
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AutoSample.AutoSample")
     pal = QPalette()
     pal.setColor(QPalette.Window, QColor(style.BG))
     pal.setColor(QPalette.Base, QColor(style.PANEL2))

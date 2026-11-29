@@ -36,6 +36,7 @@ Full guide: [docs/usage.md](docs/usage.md).
 - Detection of the real pitch, warning about synth transposition, root note from the real pitch
 - Input monitoring and listening through the same device (works with ASIO)
 - Batch recording of several programs (Program Change + Bank MSB/LSB) — each becomes a separate instrument
+- **VST3 / VST2 effect chain** (noise reducers or anything else): plugin catalog with crash-safe scanning, plugin windows, live monitoring through the chain, settings saved in presets
 - Automatic trimming of silence at the start and end, fade in/out, DC removal
 - Normalization: each sample separately or the whole instrument (dynamics between layers are kept)
 - Automatic loop point search with crossfade

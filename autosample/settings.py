@@ -72,6 +72,9 @@ class Settings:
     auto_loop: bool = False
     loop_min_s: float = 0.5
     loop_xfade_ms: float = 30.0
+    # --- effect plugins (VST2/VST3 chain, see fxchain.py) ---
+    fx_on: bool = True
+    fx_chain: str = ""             # JSON list of slots: plugin identity, enabled, base64 state
     # --- export ---
     name: str = "MySynth"
     output_dir: str = ""

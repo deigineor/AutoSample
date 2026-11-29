@@ -25,7 +25,8 @@ if not win:
 pyz = PYZ(a.pure)
 
 if win:
-    exe = EXE(pyz, a.scripts, a.binaries, a.datas, name="AutoSample", console=False, upx=False)
+    exe = EXE(pyz, a.scripts, a.binaries, a.datas, name="AutoSample", console=False, upx=False,
+              icon=os.path.join(SPECPATH, "autosample.ico"))
 else:
     exe = EXE(pyz, a.scripts, exclude_binaries=True, name="AutoSample", console=False, upx=False)
     coll = COLLECT(exe, a.binaries, a.datas, name="AutoSample", upx=False)

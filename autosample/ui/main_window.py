@@ -12,6 +12,7 @@ from PySide6.QtCore import QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -43,6 +44,7 @@ from .. import __version__, dsp
 from ..audio import AudioInput, input_devices, output_devices
 from ..engine import Job, SamplingEngine, build_jobs
 from ..export import SampleResult, instrument_dir, write_mappings
+from ..fxchain import HOST
 from ..i18n import LANGUAGES, UK, language, set_language, tr
 from ..midi import MidiOut
 from ..pitch import detect_pitch
@@ -56,8 +58,9 @@ from ..settings import (
     parse_values,
     parse_velocities,
 )
-from ..wavfile import read_wav
+from ..wavfile import read_wav, write_wav
 from . import style as S
+from .fx_panel import FxChainPanel
 from .widgets import KeyboardWidget, LevelMeter, NoteSpinBox, WaveformWidget
 
 LOG_COLORS = {"info": S.MUTED, "ok": S.ACCENT, "warn": S.WARN, "err": S.REC}
@@ -111,6 +114,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"AutoSample {__version__}")
         self.resize(1360, 860)
         self.audio = AudioInput()
+        self.audio.fx = HOST.process_live      # passes the signal through unless "hear the chain" is on
         self.midi = MidiOut()
         self.engine: SamplingEngine | None = None
         self.results: dict = {}
@@ -481,6 +485,13 @@ class MainWindow(QMainWindow):
 
     # ---- tab: processing ----
     def _tab_process(self):
+        g0, f0 = self._group(tr("Effects (VST plugins)"))
+        self.fx_panel = FxChainPanel()
+        self.fx_panel.changed.connect(self._changed)
+        self.fx_panel.message.connect(lambda lvl, t: self._log(t, lvl))
+        self.fx_panel.previewRequested.connect(self._fx_preview)
+        f0.addRow(self.fx_panel)
+
         g1, f1 = self._group(tr("Sample start"))
         self.ch_tstart = QCheckBox(tr("Auto-trim silence at the start"))
         self.sp_tstart = _dspin(-90, -10, -50, " dB", 1, 0)
@@ -537,7 +548,7 @@ class MainWindow(QMainWindow):
                          "The points are written to the WAV (smpl), SFZ and DecentSampler."), objectName="Muted")
         hint.setWordWrap(True)
         f4.addRow(hint)
-        return self._scroll(g1, g2, g3, g5, g4)
+        return self._scroll(g0, g1, g2, g3, g5, g4)
 
     # ---- tab: export ----
     def _tab_export(self):
@@ -666,6 +677,8 @@ class MainWindow(QMainWindow):
         s.naming = self.ed_naming.text().strip() or Settings.naming
         s.note_names_c3 = bool(self.cb_c3.currentData())
         s.export_sfz, s.export_ds = self.ch_sfz.isChecked(), self.ch_ds.isChecked()
+        s.fx_on = HOST.enabled
+        s.fx_chain = HOST.to_json(sync=False)   # states are pulled from the plugins at save points
         return s
 
     def apply(self, s: Settings):
@@ -746,7 +759,20 @@ class MainWindow(QMainWindow):
         self._update_release_rows()
         self._restart_audio()
         self._open_midi()
+        self._apply_fx(s)
         self._changed()
+
+    def _apply_fx(self, s: Settings):
+        HOST.enabled = s.fx_on
+        if s.fx_chain or HOST.slots:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                errors = HOST.from_json(s.fx_chain, float(self.audio.sr or s.sample_rate))
+            finally:
+                QApplication.restoreOverrideCursor()
+            for e in errors:
+                self._log(tr("Effect plugin not loaded — {e}", e=e), "err")
+        self.fx_panel.refresh()
 
     @staticmethod
     def _select_text(cb: QComboBox, text, data=None):
@@ -785,7 +811,9 @@ class MainWindow(QMainWindow):
                 return
             self.engine.stop()
             self.engine.wait(3000)
+        self.fx_panel.close_editors()
         try:
+            HOST.sync_states()
             self.collect().save(config_dir() / "last_session.json")
             QSettings("AutoSample", "AutoSample").setValue("geometry", self.saveGeometry())
         except Exception:
@@ -1138,7 +1166,8 @@ class MainWindow(QMainWindow):
             self._log(tr("Cannot create the folder: {e}", e=e), "err")
             return
         self.audio.stop_play()
-        self.engine = SamplingEngine(s, self.audio, self.midi, jobs, self.results, self)
+        fx = HOST.process if HOST.active() else None
+        self.engine = SamplingEngine(s, self.audio, self.midi, jobs, self.results, self, fx=fx)
         self.engine.progress.connect(self._on_progress)
         self.engine.sampleDone.connect(self._on_sample)
         self.engine.noteActive.connect(self.keyboard.set_active)
@@ -1150,6 +1179,8 @@ class MainWindow(QMainWindow):
         self._set_status(tr("Recording… {done} / {total}", done=0, total=len(jobs)))
         dest = instrument_dir(s, s.programs()[0]).parent if s.send_program else instrument_dir(s, None)
         self._log(tr("Start: {n} samples → {dest}", n=len(jobs), dest=dest), "info")
+        if fx is not None:
+            self._log(tr("Effects: {chain}", chain=HOST.summary()), "info")
         self.engine.start()
 
     def _stop(self):
@@ -1169,6 +1200,7 @@ class MainWindow(QMainWindow):
         for w in (self.btn_rerec, self.btn_del, self.btn_map, self.btn_test, self.btn_floor, self.btn_play):
             w.setEnabled(not on)
         self.keyboard.setEnabled(not on)
+        self.fx_panel.set_running(on)
         # devices cannot be changed while recording
         for w in (self.cb_api, self.cb_in, self.cb_chan, self.cb_sr, self.cb_midi, self.sp_mch, self.cb_lang):
             w.setEnabled(not on)
@@ -1354,8 +1386,68 @@ class MainWindow(QMainWindow):
         m.addAction(tr("▶  Play"), self._play_selected)
         m.addAction(tr("⟳  Re-record"), self._rerecord_selected)
         m.addSeparator()
+        m.addAction(tr("▶  Play through the effect chain"), self._fx_preview)
+        m.addAction(tr("Apply the effect chain to the file(s)…"), self._fx_apply_selected)
+        m.addSeparator()
         m.addAction(tr("✕  Delete"), self._delete_selected)
         m.exec(self.table.viewport().mapToGlobal(pos))
+
+    # ==================================================================
+    # effect chain on existing samples
+    # ==================================================================
+    def _fx_preview(self):
+        if self.engine and self.engine.isRunning():
+            return
+        sel = self._selected()
+        if not sel:
+            self._log(tr("Select a sample in the table first."), "warn")
+            return
+        if not HOST.active():
+            self._log(tr("The effect chain is empty or switched off."), "warn")
+            return
+        try:
+            data, sr, _ = read_wav(sel[0].path)
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                y, warns = HOST.process(data, sr)
+            finally:
+                QApplication.restoreOverrideCursor()
+            for w in warns:
+                self._log(tr("Effect skipped — {w}", w=w), "err")
+            self.audio.play(y, sr)
+            self.wave.set_data(y, sr, sel[0].loop, tr("{name} · through the chain", name=os.path.basename(sel[0].path)))
+        except Exception as e:
+            self._log(tr("Playback failed: {e}", e=e), "err")
+
+    def _fx_apply_selected(self):
+        sel = self._selected()
+        if not sel or (self.engine and self.engine.isRunning()):
+            return
+        if not HOST.active():
+            self._log(tr("The effect chain is empty or switched off."), "warn")
+            return
+        if not _confirm(self, tr("Apply effects"),
+                        tr("Process {n} file(s) with: {chain}?\nThe files are overwritten.", n=len(sel),
+                           chain=HOST.summary())):
+            return
+        s = self.collect()
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            for r in sel:
+                try:
+                    data, sr, meta = read_wav(r.path)
+                    y, warns = HOST.process(data, sr)
+                    for w in warns:
+                        self._log(tr("Effect skipped — {w}", w=w), "err")
+                    write_wav(r.path, y, sr, s.bit_depth, root_note=r.root_note, loop=meta.get("loop") or r.loop)
+                    r.peak_db = dsp.lin2db(dsp.peak(y))
+                    self._upsert_row(r)
+                except Exception as e:
+                    self._log(tr("Could not process {path}: {e}", path=r.path, e=e), "err")
+        finally:
+            QApplication.restoreOverrideCursor()
+        self._log(tr("Effects applied to {n} file(s).", n=len(sel)), "ok")
+        self._on_select()
 
     # ==================================================================
     # presets
@@ -1377,6 +1469,8 @@ class MainWindow(QMainWindow):
                                               str(config_dir() / "presets" / f"{s.name}.json"),
                                               "AutoSample preset (*.json)")
         if path:
+            HOST.sync_states()
+            s = self.collect()
             s.save(path)
             self._log(tr("Preset saved: {path}", path=path), "ok")
 
