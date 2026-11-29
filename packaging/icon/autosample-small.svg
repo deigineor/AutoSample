@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- simplified for 16-32 px: no keyboard, thick decaying wave, rec dot -->
+  <rect x="0.5" y="0.5" width="31" height="31" rx="7" fill="#1c2027"/>
+  <path d="M4 17 C6 17 6.5 6 9 6 C11.5 6 12 26 14.5 26 C17 26 17.5 10 20 10 C22.5 10 23 22 25 22 C26.5 22 27 17 28.5 17"
+        fill="none" stroke="#4fd1c5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="25.5" cy="6.5" r="3.5" fill="#ff5c5c"/>
+</svg>

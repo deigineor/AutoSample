@@ -71,6 +71,7 @@ class AudioInput:
         self.out_error = ""
         self.monitor = False
         self.monitor_gain = 1.0
+        self.fx = None                # live effect chain for the monitor: callable (x, sr) -> y
         self._play: np.ndarray | None = None
         self._play_pos = 0
         self._ring = np.zeros((1, 2), np.float32)
@@ -180,6 +181,15 @@ class AudioInput:
                 self._captured += frames
         return x
 
+    def _monitor_signal(self, x: np.ndarray) -> np.ndarray:
+        fx = self.fx
+        if fx is not None:
+            try:
+                x = fx(x, self.sr)
+            except Exception:  # noqa: BLE001 - never break the audio callback
+                pass
+        return x
+
     def _to_out(self, x: np.ndarray) -> np.ndarray:
         if x.shape[1] == self.out_ch:
             return x
@@ -201,7 +211,8 @@ class AudioInput:
                 self._play = None
 
     def _in_cb(self, indata, frames, t, status):
-        x = self._handle_input(indata, frames, status)
+        # the chain sees the input even with the monitor off: a plugin window that is open must "hear" it
+        x = self._monitor_signal(self._handle_input(indata, frames, status))
         if self.monitor and self.out_stream is not None and self.out_sr == self.sr:
             y = self._to_out(x) * self.monitor_gain
             ring = self._ring
@@ -230,7 +241,7 @@ class AudioInput:
         self._mix_play(outdata, frames)
 
     def _duplex_cb(self, indata, outdata, frames, t, status):
-        x = self._handle_input(indata, frames, status)
+        x = self._monitor_signal(self._handle_input(indata, frames, status))
         if self.monitor:
             outdata[:] = self._to_out(x) * self.monitor_gain
         else:

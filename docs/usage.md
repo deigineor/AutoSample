@@ -86,6 +86,20 @@ On the **Process** tab:
   AutoSample always measures the real pitch of each sample. If it differs from the sent note, you get a warning. That usually means the synth is transposed (Octave or Transpose setting in the preset).
 - **Auto loop:** finds loop points between the attack and the note-off, using zero crossings and the best correlation. Set the minimum loop length and the crossfade length.
 
+### Effects (VST plugins)
+
+At the top of the **Process** tab is an effect chain, like audio filters in OBS: any number of VST3 or VST2 plugins, applied to every take from top to bottom. It is meant mainly for noise reducers, but any effect works.
+
+- **+ Add** opens the plugin catalog. The first time it opens it scans the standard VST folders (and the folder from the registry). Scanning runs in separate processes, so a plugin that crashes or hangs is marked as failed and skipped instead of taking AutoSample down. Later scans only look at new and changed files; the **…** menu has a full rescan, retrying failed plugins, adding your own folder and the list of failures.
+- The filter defaults to **Noise reduction** (it guesses by name); switch to **All effects** to see everything. **Browse for a file…** adds a `.vst3` or `.dll` directly, without scanning.
+- Tick or untick a plugin to bypass it, reorder with ▲ ▼ or by dragging, open the plugin's own window with **Interface…** or a double-click.
+- The chain runs on the whole take, including the pre-roll before the note, *before* trimming: adaptive noise reducers learn the noise from the pre-roll, and trimming works on the cleaned signal. Plugin latency is compensated.
+- **Hear the chain in the monitor** runs the live input through the plugins while monitoring, to tune them by ear or to let a "learn" noise reducer (for example Brusfri) capture the noise.
+- **▶ Selected sample through chain** plays the selected sample processed by the current chain. The table's right-click menu can also apply the chain to already recorded files (they are overwritten).
+- Plugin settings are saved with the session and with presets.
+
+Notes: VST2 shell plugins (Waves) are not supported — use their VST3 versions. The plugin catalog is stored in `%APPDATA%\AutoSample\plugins.json`.
+
 ## Export
 
 On the **Export** tab:

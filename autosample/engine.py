@@ -58,8 +58,10 @@ class SamplingEngine(QThread):
     finishedRun = Signal(bool)               # True = finished completely
 
     def __init__(self, s: Settings, audio: AudioInput, midi: MidiOut, jobs: list[Job],
-                 existing: dict, parent=None):
+                 existing: dict, parent=None, fx=None):
         super().__init__(parent)
+        self.fx = fx                         # plugin chain callable (x, sr) -> (y, warnings) or None
+        self._fx_warned: set[str] = set()
         self.s = s
         self.audio = audio
         self.midi = midi
@@ -177,7 +179,11 @@ class SamplingEngine(QThread):
 
             # --- processing ---
             ps = replace(s, auto_loop=False) if swell else s   # no looping for swell — it is a movement
-            y, info = dsp.process(raw, sr, ps, on_frame, off_frame)
+            y, info = dsp.process(raw, sr, ps, on_frame, off_frame, fx=self.fx)
+            for w in info["fx_warnings"]:
+                if w not in self._fx_warned:      # report each plugin problem once per run
+                    self._fx_warned.add(w)
+                    self._log(tr("Effect skipped — {w}", w=w), "err")
             if len(y) == 0 or info["raw_peak"] < 1e-5:
                 self._log(tr("{label}: silence — check the input/MIDI.", label=label), "warn")
             clipped = dsp.peak(raw) >= 0.999
