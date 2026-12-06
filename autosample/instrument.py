@@ -41,6 +41,7 @@ class InstrumentPlugin:
                 raise RuntimeError("this VST2 plugin is an effect, not an instrument")
         else:
             import pedalboard
+
             # pedalboard's native code imports this module only when MIDI is sent to an instrument, so PyInstaller
             # cannot see it: import it explicitly (frozen exe failed with "No module named 'pedalboard.midi_utils'")
             import pedalboard.midi_utils  # noqa: F401
