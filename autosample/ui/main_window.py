@@ -1306,6 +1306,10 @@ class MainWindow(QMainWindow):
         if vsti:
             inst = INST.inst
             INST.live = False                     # the engine owns the plugin until it finishes
+            try:
+                inst.reset()                      # here, on the main thread: a VST3 cannot be reset from the engine
+            except Exception:  # noqa: BLE001 - a plugin that fails to reset is still usable (all-notes-off follows)
+                pass
             inst.set_offline(not s.vsti_realtime)
         self.engine = SamplingEngine(s, self.audio, self.midi, jobs, self.results, self, fx=fx, instrument=inst)
         self.engine.progress.connect(self._on_progress)

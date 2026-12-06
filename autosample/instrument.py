@@ -65,6 +65,11 @@ class InstrumentPlugin:
         if self.format == "VST2":
             y = self.p.render(midi, nframes, sr, reset=reset, realtime=realtime)
         else:
+            # pedalboard resets a VST3 by reloading it, which JUCE allows only on the main (message) thread:
+            # elsewhere it raises "must be reloaded on the main thread". The engine thread therefore skips it;
+            # the caller resets on the main thread beforehand (reset()) and all-notes-off clears the rest.
+            if reset and threading.current_thread() is not threading.main_thread():
+                reset = False
             last = (nframes - 1) / sr
             msgs = [(bytes(d), min(max(0, f), nframes - 1) / sr if f < nframes else last) for f, d in midi]
             y = self.p(msgs, duration=nframes / sr, sample_rate=float(sr), num_channels=2,
@@ -79,6 +84,11 @@ class InstrumentPlugin:
             out[:min(nframes, len(y))] = y[:nframes]
             y = out
         return np.ascontiguousarray(y, dtype=np.float32)
+
+    def reset(self):
+        """Clear voices, tails and internal buffers. Call on the main thread (a VST3 is reloaded)."""
+        with self.lock:
+            self.p.reset()               # Vst2Plugin.reset() / pedalboard Plugin.reset()
 
     def set_offline(self, on: bool):
         if self.format == "VST2":
