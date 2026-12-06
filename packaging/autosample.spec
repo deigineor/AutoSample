@@ -16,6 +16,8 @@ a = Analysis(
     pathex=[root],
     binaries=binaries,
     datas=[(os.path.join(root, "autosample", "ui", "icons"), "autosample/ui/icons")],
+    # imported from pedalboard's C++ code at render time (invisible to the import scanner)
+    hiddenimports=["pedalboard.midi_utils"],
     runtime_hooks=[os.path.join(SPECPATH, "rthook_portaudio.py")],
 )
 if not win:
