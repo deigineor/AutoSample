@@ -28,18 +28,24 @@ def write_wav(path, data: np.ndarray, sr: int, bit_depth: str = "24",
         payload = ints.reshape(-1).view(np.uint8).reshape(-1, 4)[:, :3].tobytes()
 
     block_align = nch * bits // 8
-    chunks = [b"fmt " + struct.pack("<IHHIIHH", 16, fmt_tag, nch, sr, sr * block_align, block_align, bits)]
+    fmt_body = struct.pack("<HHIIHH", fmt_tag, nch, sr, sr * block_align, block_align, bits)
+    if fmt_tag != 1:
+        fmt_body += struct.pack("<H", 0)  # cbSize: required by the spec for non-PCM (float) formats
+    chunks = [b"fmt " + struct.pack("<I", len(fmt_body)) + fmt_body]
     if fmt_tag == 3:
         chunks.append(b"fact" + struct.pack("<II", 4, frames))
-    pad = b"\x00" if len(payload) % 2 else b""
-    chunks.append(b"data" + struct.pack("<I", len(payload)) + payload + pad)
 
+    # smpl goes BEFORE data: many samplers/readers stop parsing at the data chunk
+    # and never see metadata written after the audio.
     if root_note is not None:
         loops = [loop] if loop else []
         body = struct.pack("<9I", 0, 0, int(1e9 / sr), int(root_note), 0, 0, 0, len(loops), 0)
         for i, (ls, le) in enumerate(loops):
             body += struct.pack("<6I", i, 0, int(ls), int(le), 0, 0)
         chunks.append(b"smpl" + struct.pack("<I", len(body)) + body)
+
+    pad = b"\x00" if len(payload) % 2 else b""
+    chunks.append(b"data" + struct.pack("<I", len(payload)) + payload + pad)
 
     riff = b"WAVE" + b"".join(chunks)
     Path(path).parent.mkdir(parents=True, exist_ok=True)
