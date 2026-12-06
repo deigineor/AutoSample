@@ -20,6 +20,11 @@ class Settings:
     first_channel: int = 1         # 1-based
     monitor_device: str = ""       # "" = same device as the input
     monitor_on: bool = False
+    # --- sound source ---
+    source: str = "hardware"       # "hardware" (MIDI out -> audio in) | "vsti" (VST instrument rendered inside)
+    instrument: str = ""           # JSON of the instrument slot: plugin identity + base64 state
+    vsti_stereo: bool = True
+    vsti_realtime: bool = False    # pace rendering to real time (for disk-streaming sample players)
     # --- MIDI ---
     midi_port: str = ""
     midi_channel: int = 1          # 1..16
@@ -151,6 +156,9 @@ class Settings:
         return self.main_samples() + self.swell_samples()
 
     def seconds_per_sample(self, hold: float | None = None) -> float:
+        if self.source == "vsti" and not self.vsti_realtime:
+            # offline rendering: typically ~10x faster than real time, plus processing
+            return 0.1 * (self.preroll_ms / 1000 + (self.hold_s if hold is None else hold) + self.release_s) + 0.05
         rel = self.release_s if self.release_mode == "fixed" else self.release_max_s * 0.5
         settle = self.expr_settle_ms / 1000 if self.expr_mode == "cc" else 0.0
         return (self.preroll_ms / 1000 + (self.hold_s if hold is None else hold) + rel

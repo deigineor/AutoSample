@@ -10,6 +10,7 @@ from . import dsp
 from .audio import AudioInput
 from .export import SampleResult, instrument_dir, sample_filename, write_mappings
 from .i18n import tr
+from .instrument import TakeRenderer, all_off
 from .midi import MidiOut, set_timer_resolution
 from .pitch import detect_pitch
 from .settings import Settings, note_name
@@ -58,8 +59,12 @@ class SamplingEngine(QThread):
     finishedRun = Signal(bool)               # True = finished completely
 
     def __init__(self, s: Settings, audio: AudioInput, midi: MidiOut, jobs: list[Job],
-                 existing: dict, parent=None, fx=None):
+                 existing: dict, parent=None, fx=None, instrument=None):
         super().__init__(parent)
+        self.inst = instrument               # InstrumentPlugin: render it offline instead of MIDI out -> audio in
+        self.sr = int(s.sample_rate) if instrument is not None else audio.sr
+        self._renderer: TakeRenderer | None = None
+        self._first_take = True
         self.fx = fx                         # plugin chain callable (x, sr) -> (y, warnings) or None
         self._fx_warned: set[str] = set()
         self.s = s
@@ -88,6 +93,13 @@ class SamplingEngine(QThread):
     def _log(self, text, level="info"):
         self.message.emit(level, text)
 
+    def snapshot(self) -> list:
+        """Audio of the take in progress (for the live waveform)."""
+        if self.inst is not None:
+            r = self._renderer
+            return list(r.chunks) if r is not None else []
+        return self.audio.snapshot()
+
     # ------------------------------------------------------------------
     def run(self):
         set_timer_resolution(True)
@@ -98,7 +110,10 @@ class SamplingEngine(QThread):
             self._log(tr("Error: {e}", e=e), "err")
         finally:
             try:
-                self.midi.panic()
+                if self.inst is not None:
+                    self._release_instrument()
+                else:
+                    self.midi.panic()
             except Exception:
                 pass
             self.noteActive.emit(-1)
@@ -108,7 +123,8 @@ class SamplingEngine(QThread):
     def _run(self) -> bool:
         s = self.s
         ch = s.midi_channel
-        sr = self.audio.sr
+        sr = self.sr
+        vsti = self.inst is not None
         total = len(self.jobs)
         new_results: list[SampleResult] = []
         t0 = time.perf_counter()
@@ -120,11 +136,15 @@ class SamplingEngine(QThread):
                 return False
 
             if job.program is not None and job.program != current_prog:
-                self.midi.program_change(ch, job.program - 1, s.bank_msb, s.bank_lsb)
                 self._log(f"Program Change → {job.program}", "info")
                 current_prog = job.program
-                if not self._wait(s.program_wait_s):
-                    continue
+                if vsti:
+                    if not self._program_vsti(ch, job.program):
+                        continue
+                else:
+                    self.midi.program_change(ch, job.program - 1, s.bank_msb, s.bank_lsb)
+                    if not self._wait(s.program_wait_s):
+                        continue
 
             label = f"{note_name(job.note, s.note_names_c3)} v{job.vel} rr{job.rr}"
             if job.expr is not None or job.art:
@@ -132,50 +152,12 @@ class SamplingEngine(QThread):
             if job.program is not None:
                 label = f"P{job.program:03d} " + label
             swell = job.art == "swell"
-            use_at = (job.expr is not None and s.expr_mode == "aftertouch") or (swell and s.swell_source == "aftertouch")
-            use_cc_swell = swell and s.swell_source == "cc"
-
-            # set the CC BEFORE the note so the synth has time to react
-            pre_cc = None
-            if job.expr is not None and s.expr_mode == "cc":
-                pre_cc = job.expr
-            elif use_cc_swell:
-                pre_cc = s.swell_from
-            if pre_cc is not None:
-                self.midi.cc(ch, s.expr_cc, pre_cc)
-                if not self._wait(s.expr_settle_ms / 1000):
-                    break
             self.noteActive.emit(job.note)
-
-            # --- recording ---
-            self.audio.begin_capture()
-            if not self._wait(s.preroll_ms / 1000):
-                break
-            on_frame = self.audio.captured_frames()
-            self.midi.note_on(ch, job.note, job.vel)
-            if job.expr is not None and s.expr_mode == "aftertouch":
-                self.midi.aftertouch(ch, job.expr)
-            completed = self._swell(ch) if swell else self._wait(s.hold_s)
-            off_frame = self.audio.captured_frames()
-            self.midi.note_off(ch, job.note)
-            if use_at:
-                self.midi.aftertouch(ch, 0)
-            if use_cc_swell:
-                self.midi.cc(ch, s.expr_cc, s.swell_from)
+            take = self._capture_vsti(job, ch) if vsti else self._capture_hw(job, ch)
             self.noteActive.emit(-1)
-            if not completed:
-                self.audio.end_capture()
+            if take is None:
                 break
-
-            if s.release_mode == "fixed":
-                if not self._wait(s.release_s):
-                    self.audio.end_capture()
-                    break
-            else:
-                if not self._wait_silence():
-                    self.audio.end_capture()
-                    break
-            raw = self.audio.end_capture()
+            raw, on_frame, off_frame = take
 
             # --- processing ---
             ps = replace(s, auto_loop=False) if swell else s   # no looping for swell — it is a movement
@@ -185,10 +167,17 @@ class SamplingEngine(QThread):
                     self._fx_warned.add(w)
                     self._log(tr("Effect skipped — {w}", w=w), "err")
             if len(y) == 0 or info["raw_peak"] < 1e-5:
-                self._log(tr("{label}: silence — check the input/MIDI.", label=label), "warn")
-            clipped = dsp.peak(raw) >= 0.999
-            if clipped:
-                self._log(tr("{label}: CLIPPING at the input! Lower the level.", label=label), "err")
+                self._log(tr("{label}: silence — the instrument made no sound (check its MIDI channel and preset).",
+                             label=label) if vsti else tr("{label}: silence — check the input/MIDI.", label=label), "warn")
+            if vsti:     # float rendering: only a problem if the file itself would clip
+                clipped = s.bit_depth != "32f" and s.normalize == "off" and dsp.peak(y) > 1.0
+                if clipped:
+                    self._log(tr("{label}: the instrument output goes above 0 dBFS — lower its volume or turn on "
+                                 "normalization.", label=label), "err")
+            else:
+                clipped = dsp.peak(raw) >= 0.999
+                if clipped:
+                    self._log(tr("{label}: CLIPPING at the input! Lower the level.", label=label), "err")
 
             # --- actual pitch ---
             off = info["noteoff"]
@@ -224,7 +213,7 @@ class SamplingEngine(QThread):
             self._log(tr("{label}  ✓  {dur:.2f} s, peak {peak:.1f} dB", label=label, dur=len(y) / sr, peak=res.peak_db)
                       + (tr("  ⟲ loop") if info["loop"] else ""), "ok")
 
-            if not self._wait(s.gap_ms / 1000):
+            if not vsti and not self._wait(s.gap_ms / 1000):
                 break
 
         if self._stop:
@@ -243,6 +232,144 @@ class SamplingEngine(QThread):
             for f in files:
                 self._log(tr("Saved: {path}", path=f), "info")
         return complete
+
+    # ------------------------------------------------------------------
+    # one take: hardware synth (MIDI out -> audio in, in real time)
+    # ------------------------------------------------------------------
+    def _capture_hw(self, job: Job, ch: int):
+        s = self.s
+        swell = job.art == "swell"
+        use_at = (job.expr is not None and s.expr_mode == "aftertouch") or (swell and s.swell_source == "aftertouch")
+        use_cc_swell = swell and s.swell_source == "cc"
+
+        # set the CC BEFORE the note so the synth has time to react
+        pre_cc = None
+        if job.expr is not None and s.expr_mode == "cc":
+            pre_cc = job.expr
+        elif use_cc_swell:
+            pre_cc = s.swell_from
+        if pre_cc is not None:
+            self.midi.cc(ch, s.expr_cc, pre_cc)
+            if not self._wait(s.expr_settle_ms / 1000):
+                return None
+
+        # --- recording ---
+        self.audio.begin_capture()
+        if not self._wait(s.preroll_ms / 1000):
+            return None
+        on_frame = self.audio.captured_frames()
+        self.midi.note_on(ch, job.note, job.vel)
+        if job.expr is not None and s.expr_mode == "aftertouch":
+            self.midi.aftertouch(ch, job.expr)
+        completed = self._swell(ch) if swell else self._wait(s.hold_s)
+        off_frame = self.audio.captured_frames()
+        self.midi.note_off(ch, job.note)
+        if use_at:
+            self.midi.aftertouch(ch, 0)
+        if use_cc_swell:
+            self.midi.cc(ch, s.expr_cc, s.swell_from)
+        if not completed:
+            self.audio.end_capture()
+            return None
+
+        if s.release_mode == "fixed":
+            if not self._wait(s.release_s):
+                self.audio.end_capture()
+                return None
+        else:
+            if not self._wait_silence():
+                self.audio.end_capture()
+                return None
+        raw = self.audio.end_capture()
+        return raw, on_frame, off_frame
+
+    # ------------------------------------------------------------------
+    # one take: VST instrument (rendered offline, sample-accurate)
+    # ------------------------------------------------------------------
+    def _program_vsti(self, ch: int, program: int) -> bool:
+        s = self.s
+        c = (ch - 1) & 0x0F
+        msgs = []
+        if s.bank_msb >= 0:
+            msgs.append(bytes([0xB0 | c, 0, s.bank_msb]))
+        if s.bank_lsb >= 0:
+            msgs.append(bytes([0xB0 | c, 32, s.bank_lsb]))
+        msgs.append(bytes([0xC0 | c, (program - 1) & 0x7F]))
+        r = TakeRenderer(self.inst, self.sr, lambda: self._stop, self.s.vsti_realtime)
+        # render a little, then give plugins that load presets in the background real time too
+        return r.settle(msgs, 0.1) and self._wait(s.program_wait_s)
+
+    def _capture_vsti(self, job: Job, ch: int):
+        s = self.s
+        sr = self.sr
+        c = (ch - 1) & 0x0F
+        R = TakeRenderer(self.inst, sr, lambda: self._stop, s.vsti_realtime)
+        swell = job.art == "swell"
+
+        def cc(num, val):
+            return bytes([0xB0 | c, num & 0x7F, val & 0x7F])
+
+        def at(val):
+            return bytes([0xD0 | c, val & 0x7F])
+
+        pre = []
+        if job.expr is not None and s.expr_mode == "cc":
+            pre.append(cc(s.expr_cc, job.expr))
+        elif swell and s.swell_source == "cc":
+            pre.append(cc(s.expr_cc, s.swell_from))
+        # between takes: silence what is left of the previous one, apply the CC, let it settle
+        settle = max(0.05, s.gap_ms / 1000, s.expr_settle_ms / 1000 if pre else 0.0)
+        if not R.settle(all_off(ch) + pre, settle, reset=self._first_take):
+            return None
+        self._first_take = False
+
+        on = int(s.preroll_ms * sr / 1000)
+        ev = [(on, bytes([0x90 | c, job.note & 0x7F, job.vel & 0x7F]))]
+        if job.expr is not None and s.expr_mode == "aftertouch":
+            ev.append((on, at(job.expr)))
+        if swell:
+            send = at if s.swell_source == "aftertouch" else (lambda v: cc(s.expr_cc, v))
+            ev.append((on, send(s.swell_from)))
+            r0 = on + int(s.swell_delay_s * sr)
+            ramp = max(1, int(max(0.01, s.swell_ramp_s) * sr))
+            last = s.swell_from
+            for f in range(0, ramp + 1, max(1, int(0.004 * sr))):
+                v = int(round(s.swell_from + (s.swell_to - s.swell_from) * min(1.0, f / ramp)))
+                if v != last:
+                    ev.append((r0 + f, send(v)))
+                    last = v
+            if last != s.swell_to:
+                ev.append((r0 + ramp, send(s.swell_to)))
+            hold = int(s.swell_hold_s() * sr)
+        else:
+            hold = int(s.hold_s * sr)
+        off = on + max(1, hold)
+        ev.append((off, bytes([0x80 | c, job.note & 0x7F, 0])))
+        if (job.expr is not None and s.expr_mode == "aftertouch") or (swell and s.swell_source == "aftertouch"):
+            ev.append((off, at(0)))
+        if swell and s.swell_source == "cc":
+            ev.append((off, cc(s.expr_cc, s.swell_from)))
+
+        self._renderer = R
+        if not R.render(ev, off):
+            return None
+        if s.release_mode == "fixed":
+            ok = R.render(ev, off + int(s.release_s * sr))
+        else:
+            ok = R.render_until_silent(ev, s.silence_db, int(s.release_max_s * sr))
+        if not ok:
+            return None
+        raw = R.audio()
+        if not s.vsti_stereo:
+            raw = raw.mean(axis=1, keepdims=True)
+        return raw, on, off
+
+    def _release_instrument(self):
+        """After the run (or a stop mid-note): no note may keep sounding when live playing resumes."""
+        msgs = [(0, m) for ch in range(1, 17) for m in all_off(ch)]
+        with self.inst.lock:
+            self.inst.render(msgs, 512, self.sr)
+        self._renderer = None
 
     def _swell(self, ch: int) -> bool:
         """Holds the note and smoothly ramps aftertouch/CC from swell_from to swell_to."""

@@ -72,6 +72,7 @@ class AudioInput:
         self.monitor = False
         self.monitor_gain = 1.0
         self.fx = None                # live effect chain for the monitor: callable (x, sr) -> y
+        self.synth = None             # live VST instrument: callable (frames, sr) -> (frames, 2) or None
         self._play: np.ndarray | None = None
         self._play_pos = 0
         self._ring = np.zeros((1, 2), np.float32)
@@ -87,6 +88,30 @@ class AudioInput:
         return self.duplex or self.out_stream is not None
 
     # ------------------------------------------------------------------
+    def start_output_only(self, out_device: int, sr: int):
+        """No audio input (e.g. only a VST instrument is recorded): open just the output."""
+        self.stop()
+        self.sr = int(sr)
+        self.out_error = ""
+        self.out_info = ""
+        apis = _api_names()
+        out_info = sd.query_devices(out_device)
+        self.out_ch = max(1, min(2, int(out_info["max_output_channels"])))
+        for rate in (self.sr, int(out_info["default_samplerate"])):
+            try:
+                self.out_stream = sd.OutputStream(device=out_device, channels=self.out_ch, samplerate=rate,
+                                                  dtype="float32", blocksize=self.BLOCK, latency="low",
+                                                  callback=self._out_cb)
+                self.out_stream.start()
+                self.out_sr = rate
+                self.out_info = f"{apis[out_info['hostapi']]} · {out_info['name']}"
+                self._ring = np.zeros((self.sr, self.out_ch), np.float32)
+                self._rw = self._rr = 0
+                return
+            except Exception as e:  # noqa: BLE001
+                self.out_stream = None
+                self.out_error = tr("Could not open the output: {error}.{hint}", error=e, hint="")
+
     def start(self, device: int, sr: int, first_ch: int, nch: int, out_device: int | None = None):
         """first_ch is the 0-based index of the first channel, nch is 1 or 2.
         out_device is the output device index or None (no output)."""
@@ -198,6 +223,11 @@ class AudioInput:
         return x.mean(axis=1, keepdims=True) if self.out_ch == 1 else x[:, :self.out_ch]
 
     def _mix_play(self, outdata, frames):
+        synth = self.synth
+        if synth is not None:
+            y = synth(frames, self.out_sr)
+            if y is not None and len(y) == frames:
+                outdata += self._to_out(y)
         with self._lock:
             buf = self._play
             if buf is None:

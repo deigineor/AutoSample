@@ -46,6 +46,8 @@ from ..engine import Job, SamplingEngine, build_jobs
 from ..export import SampleResult, instrument_dir, write_mappings
 from ..fxchain import HOST
 from ..i18n import LANGUAGES, UK, language, set_language, tr
+from ..instrument import HOST as INST
+from ..instrument import TakeRenderer, all_off
 from ..midi import MidiOut
 from ..pitch import detect_pitch
 from ..settings import (
@@ -61,6 +63,7 @@ from ..settings import (
 from ..wavfile import read_wav, write_wav
 from . import style as S
 from .fx_panel import FxChainPanel
+from .instrument_panel import InstrumentPanel
 from .widgets import KeyboardWidget, LevelMeter, NoteSpinBox, WaveformWidget
 
 LOG_COLORS = {"info": S.MUTED, "ok": S.ACCENT, "warn": S.WARN, "err": S.REC}
@@ -115,6 +118,8 @@ class MainWindow(QMainWindow):
         self.resize(1360, 860)
         self.audio = AudioInput()
         self.audio.fx = HOST.process_live      # passes the signal through unless "hear the chain" is on
+        self.audio.synth = INST.render_live    # the VST instrument, when one is loaded, plays through the output
+        INST.live = True
         self.midi = MidiOut()
         self.engine: SamplingEngine | None = None
         self.results: dict = {}
@@ -147,7 +152,7 @@ class MainWindow(QMainWindow):
         hl = QHBoxLayout(header)
         hl.setContentsMargins(18, 10, 18, 10)
         logo = QLabel("AUTO·SAMPLE", objectName="Logo")
-        sub = QLabel("hardware synth sampler", objectName="LogoSub")
+        sub = QLabel("hardware & VST synth sampler", objectName="LogoSub")
         lv = QVBoxLayout()
         lv.setSpacing(0)
         lv.addWidget(logo)
@@ -214,6 +219,7 @@ class MainWindow(QMainWindow):
         ll.setSpacing(10)
         self.tabs = QTabWidget()
         self.tabs.addTab(self._tab_connect(), tr("Connection"))
+        self.tabs.addTab(self._tab_instrument(), tr("Source"))
         self.tabs.addTab(self._tab_record(), tr("Recording"))
         self.tabs.addTab(self._tab_process(), tr("Processing"))
         self.tabs.addTab(self._tab_export(), tr("Export"))
@@ -280,7 +286,7 @@ class MainWindow(QMainWindow):
         lower.setSizes([300, 120])
         rl.addWidget(lower, 3)
         body.addWidget(right)
-        body.setSizes([440, 900])
+        body.setSizes([470, 870])
 
         QShortcut(QKeySequence(Qt.Key_Space), self, activated=self._play_selected)
         QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self._escape)
@@ -363,6 +369,29 @@ class MainWindow(QMainWindow):
         l4.setContentsMargins(0, 14, 0, 0)
         l4.addWidget(b_ref)
         return self._scroll(g1, g2, g3, g4)
+
+    # ---- tab: sound source (hardware synth / VST instrument) ----
+    def _tab_instrument(self):
+        self.inst_panel = InstrumentPanel(lambda: int(self.cb_sr.currentData() or 48000))
+        self.inst_panel.changed.connect(self._changed)
+        self.inst_panel.sourceChanged.connect(self._source_changed)
+        self.inst_panel.message.connect(lambda lvl, t: self._log(t, lvl))
+        sa = QScrollArea()
+        sa.setWidgetResizable(True)
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        sa.setWidget(self.inst_panel)
+        return sa
+
+    @property
+    def vsti(self) -> bool:
+        return self.inst_panel.source == "vsti"
+
+    def _source_changed(self, src):
+        if self._loading:
+            return
+        self.lbl_meter.setText(tr("INSTRUMENT LEVEL") if src == "vsti" else tr("INPUT LEVEL"))
+        if src == "vsti" and not self.audio.has_output:
+            self._restart_audio()
 
     # ---- tab: recording ----
     def _tab_record(self):
@@ -590,8 +619,8 @@ class MainWindow(QMainWindow):
         l = QVBoxLayout(card)
         l.setContentsMargins(12, 10, 12, 12)
         top = QHBoxLayout()
-        t = QLabel(tr("INPUT LEVEL"), objectName="Muted")
-        top.addWidget(t)
+        self.lbl_meter = QLabel(tr("INPUT LEVEL"), objectName="Muted")
+        top.addWidget(self.lbl_meter)
         top.addStretch(1)
         self.lbl_floor = QLabel("", objectName="Muted")
         top.addWidget(self.lbl_floor)
@@ -679,6 +708,10 @@ class MainWindow(QMainWindow):
         s.export_sfz, s.export_ds = self.ch_sfz.isChecked(), self.ch_ds.isChecked()
         s.fx_on = HOST.enabled
         s.fx_chain = HOST.to_json(sync=False)   # states are pulled from the plugins at save points
+        s.source = self.inst_panel.source
+        s.instrument = INST.to_json(sync=False)
+        s.vsti_stereo = self.inst_panel.ch_stereo.isChecked()
+        s.vsti_realtime = self.inst_panel.ch_rt.isChecked()
         return s
 
     def apply(self, s: Settings):
@@ -754,12 +787,17 @@ class MainWindow(QMainWindow):
             self.ed_naming.setText(s.naming)
             self.ch_sfz.setChecked(s.export_sfz)
             self.ch_ds.setChecked(s.export_ds)
+            self.inst_panel.ch_stereo.setChecked(s.vsti_stereo)
+            self.inst_panel.ch_rt.setChecked(s.vsti_realtime)
+            self.inst_panel.set_source(s.source)
         finally:
             self._loading = False
         self._update_release_rows()
         self._restart_audio()
         self._open_midi()
         self._apply_fx(s)
+        self._apply_instrument(s)
+        self._source_changed(s.source)
         self._changed()
 
     def _apply_fx(self, s: Settings):
@@ -773,6 +811,18 @@ class MainWindow(QMainWindow):
             for e in errors:
                 self._log(tr("Effect plugin not loaded — {e}", e=e), "err")
         self.fx_panel.refresh()
+
+    def _apply_instrument(self, s: Settings):
+        if s.instrument or INST.slot is not None:
+            self.inst_panel.close_editor()
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                err = INST.from_json(s.instrument, float(s.sample_rate))
+            finally:
+                QApplication.restoreOverrideCursor()
+            if err:
+                self._log(tr("VST instrument not loaded — {name}: {e}", name=INST.name, e=err), "err")
+        self.inst_panel.refresh()
 
     @staticmethod
     def _select_text(cb: QComboBox, text, data=None):
@@ -803,6 +853,7 @@ class MainWindow(QMainWindow):
         if geo is not None:
             self.restoreGeometry(geo)
         self._log(tr("Choose the audio input and MIDI port on the “Connection” tab, press “Test note” — and off you go."), "info")
+        self._log(tr("To sample a VST instrument instead of a hardware synth, open the “Source” tab."), "info")
 
     def closeEvent(self, e):
         if self.engine and self.engine.isRunning():
@@ -812,8 +863,10 @@ class MainWindow(QMainWindow):
             self.engine.stop()
             self.engine.wait(3000)
         self.fx_panel.close_editors()
+        self.inst_panel.close_editor()
         try:
             HOST.sync_states()
+            INST.sync_state()
             self.collect().save(config_dir() / "last_session.json")
             QSettings("AutoSample", "AutoSample").setValue("geometry", self.saveGeometry())
         except Exception:
@@ -903,11 +956,12 @@ class MainWindow(QMainWindow):
             return
         idx = self.cb_in.currentData()
         ch = self.cb_chan.currentData()
+        sr = int(self.cb_sr.currentData() or 48000)
         if idx is None or ch is None:
             self.audio.stop()
+            self._output_only(sr)
             return
         first, stereo = ch
-        sr = int(self.cb_sr.currentData() or 48000)
         out = self._resolve_output(idx)
         try:
             self.audio.start(idx, sr, first - 1, 2 if stereo else 1, out)
@@ -918,6 +972,7 @@ class MainWindow(QMainWindow):
             self.audio.stop()
             self._log(tr("Could not open the audio input ({sr} Hz): {e}", sr=sr, e=e), "err")
             self._set_status(tr("Audio input not open"))
+            self._output_only(sr, out)
         if self.audio.out_error:
             self.lbl_out.setText("⚠ " + self.audio.out_error)
             self._log(self.audio.out_error, "warn")
@@ -931,9 +986,22 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_out.setText("")
 
+    def _output_only(self, sr: int, out=None):
+        """No usable audio input: still open the output, so a VST instrument and playback can be heard."""
+        if out is None:
+            out = self._resolve_output(None)
+        if out is None:
+            return
+        try:
+            self.audio.start_output_only(out, sr)
+        except Exception as e:  # noqa: BLE001
+            self.audio.out_error = str(e)
+
     def _resolve_output(self, in_idx):
         """Index of the output device for playback/monitoring."""
         data = self.cb_out.currentData()
+        if in_idx is None and data == "same":
+            data = "default"
         try:
             if data == "same":
                 info = sd.query_devices(in_idx)
@@ -1001,6 +1069,11 @@ class MainWindow(QMainWindow):
         self.sp_norm.setEnabled(s.normalize != "off")
         self.sp_lmin.setEnabled(s.auto_loop)
         self.sp_lx.setEnabled(s.auto_loop)
+        running = bool(self.engine and self.engine.isRunning())
+        vsti = s.source == "vsti"
+        self.btn_floor.setEnabled(not vsti and not running)
+        self.btn_mon.setEnabled(not vsti)
+        self.cb_midi.setEnabled(not vsti and not running)
 
     def _update_release_rows(self):
         fixed = self.cb_rel.currentData() == "fixed"
@@ -1024,20 +1097,30 @@ class MainWindow(QMainWindow):
     # timer: level meter + live waveform
     # ==================================================================
     def _tick(self):
-        if self.audio.running:
+        if self.vsti:
+            pk = INST.read_peaks()
+            self.meter.set_peaks(pk if self.inst_panel.ch_stereo.isChecked() else [float(pk.max())])
+        elif self.audio.running:
             self.meter.set_peaks(self.audio.read_peaks())
         else:
             self.meter.set_peaks([0.0] * self.audio.nch)
         if self.engine and self.engine.isRunning():
-            chunks = self.audio.snapshot()
+            chunks = self.engine.snapshot()
             if chunks:
                 d = np.concatenate(chunks, axis=0)
-                self.wave.set_data(d, self.audio.sr, title="● REC", live=True)
+                self.wave.set_data(d, self.engine.sr, title="● REC", live=True)
 
     # ==================================================================
     # test / noise / panic / keyboard
     # ==================================================================
     def _need_midi(self) -> bool:
+        if self.vsti:
+            if INST.inst is None:
+                self._log(tr("First choose a VST instrument on the “Source” tab.") if INST.slot is None
+                          else tr("The VST instrument is not loaded — see the “Source” tab."), "warn")
+                self.tabs.setCurrentIndex(1)
+                return False
+            return True
         if not self.midi.is_open:
             self._log(tr("First choose a MIDI port on the “Connection” tab."), "warn")
             self.tabs.setCurrentIndex(0)
@@ -1052,6 +1135,9 @@ class MainWindow(QMainWindow):
         n = notes[len(notes) // 2] if notes else 60
         v = s.velocity_list()[-1]
         hold = min(s.hold_s, 2.0)
+        if self.vsti:
+            self._test_note_vsti(s, n, v, hold)
+            return
         capture = self.audio.running
         if capture:
             self.audio.begin_capture()
@@ -1063,43 +1149,91 @@ class MainWindow(QMainWindow):
             self.btn_test.setEnabled(True)
             if not capture:
                 return
-            x = self.audio.end_capture()
-            pk = dsp.peak(x)
-            if pk < 1e-4:
-                self._log(tr("Test: sent {note} ({n}) on channel {ch}, but the input is silent. "
-                             "Check the cable, the input and the synth's MIDI channel.",
-                             note=note_name(n, s.note_names_c3), n=n, ch=s.midi_channel), "warn")
-                return
-            det, conf = detect_pitch(x, self.audio.sr, int(0.15 * self.audio.sr))
-            name = f"{note_name(n, s.note_names_c3)} ({n})"
-            if det is None or conf < 0.6:
-                self._log(tr("Test: sent {name}, level {level:.1f} dB, pitch not detected.", name=name, level=dsp.lin2db(pk)), "info")
-            elif abs(det - n) < 0.5:
-                self._log(tr("Test: sent {name} → sounds as {heard} ({cents:+.0f}¢), level {level:.1f} dB ✓",
-                             name=name, heard=note_name(round(det), s.note_names_c3),
-                             cents=(det - round(det)) * 100, level=dsp.lin2db(pk)), "ok")
-            else:
-                self._log(tr("Test: sent {name}, but it sounds as {heard} ({shift:+.1f} st)! MIDI is fine — this is "
-                             "a transposition on the synth (Octave/Transpose in the preset). Or choose "
-                             "“Root note: by actual pitch”.",
-                             name=name, heard=note_name(round(det), s.note_names_c3), shift=det - n), "warn")
+            self._report_test(self.audio.end_capture(), self.audio.sr, s, n)
 
         QTimer.singleShot(int(hold * 1000), release)
+
+    def _test_note_vsti(self, s: Settings, n: int, v: int, hold: float):
+        """Render a test note offline (like a real take), play it and check its pitch."""
+        inst = INST.inst
+        sr = int(s.sample_rate)
+        INST.live = False
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            c = (s.midi_channel - 1) & 0x0F
+            r = TakeRenderer(inst, sr)
+            r.settle(all_off(s.midi_channel), 0.1)
+            on, off = int(0.05 * sr), int((0.05 + hold) * sr)
+            ev = [(on, bytes([0x90 | c, n, v])), (off, bytes([0x80 | c, n, 0]))]
+            r.render(ev, off + int(min(2.0, max(0.5, s.release_s)) * sr))
+            x = r.audio()
+            r.settle(all_off(s.midi_channel), 0.02)
+        except Exception as e:  # noqa: BLE001
+            self._log(tr("Could not render the test note: {e}", e=e), "err")
+            return
+        finally:
+            INST.live = True
+            QApplication.restoreOverrideCursor()
+        self.keyboard.set_active(-1)
+        self.wave.set_data(x, sr, title=tr("Test note"))
+        if self.audio.has_output:
+            self.audio.play(x, sr)
+        else:
+            self._log(self.audio.out_error or tr("The output is not open — choose it on the “Connection” tab."), "warn")
+        self._report_test(x, sr, s, n)
+
+    def _report_test(self, x, sr: int, s: Settings, n: int):
+        pk = dsp.peak(x)
+        if pk < 1e-4:
+            if self.vsti:
+                self._log(tr("Test: sent {note} ({n}) on channel {ch}, but the instrument is silent. "
+                             "Check its preset and MIDI channel.",
+                             note=note_name(n, s.note_names_c3), n=n, ch=s.midi_channel), "warn")
+                return
+            self._log(tr("Test: sent {note} ({n}) on channel {ch}, but the input is silent. "
+                         "Check the cable, the input and the synth's MIDI channel.",
+                         note=note_name(n, s.note_names_c3), n=n, ch=s.midi_channel), "warn")
+            return
+        det, conf = detect_pitch(x, sr, int(0.15 * sr))
+        name = f"{note_name(n, s.note_names_c3)} ({n})"
+        if det is None or conf < 0.6:
+            self._log(tr("Test: sent {name}, level {level:.1f} dB, pitch not detected.", name=name, level=dsp.lin2db(pk)), "info")
+        elif abs(det - n) < 0.5:
+            self._log(tr("Test: sent {name} → sounds as {heard} ({cents:+.0f}¢), level {level:.1f} dB ✓",
+                         name=name, heard=note_name(round(det), s.note_names_c3),
+                         cents=(det - round(det)) * 100, level=dsp.lin2db(pk)), "ok")
+        else:
+            self._log(tr("Test: sent {name}, but it sounds as {heard} ({shift:+.1f} st)! MIDI is fine — this is "
+                         "a transposition on the synth (Octave/Transpose in the preset). Or choose "
+                         "“Root note: by actual pitch”.",
+                         name=name, heard=note_name(round(det), s.note_names_c3), shift=det - n), "warn")
 
     def _kb_press(self, n, vel=None):
         if not self._need_midi():
             return
-        self.midi.note_on(self.sp_mch.value(), n, vel or parse_velocities(self.ed_vels.text())[-1])
+        vel = vel or parse_velocities(self.ed_vels.text())[-1]
+        if self.vsti:
+            if not self.audio.has_output and not getattr(self, "_warned_out", False):
+                self._warned_out = True
+                self._log(self.audio.out_error or tr("The output is not open — choose it on the “Connection” tab."), "warn")
+            INST.note_on(self.sp_mch.value(), n, vel)
+        else:
+            self.midi.note_on(self.sp_mch.value(), n, vel)
         self.keyboard.set_active(n)
 
     def _kb_release(self, n):
-        if self.midi.is_open:
+        if self.vsti:
+            INST.note_off(self.sp_mch.value(), n)
+        elif self.midi.is_open:
             self.midi.note_off(self.sp_mch.value(), n)
         if not (self.engine and self.engine.isRunning()):
             self.keyboard.set_active(-1)
 
     def _panic(self):
-        if self.midi.is_open:
+        if self.vsti:
+            INST.panic()
+            self._log("Panic: All Notes Off", "info")
+        elif self.midi.is_open:
             self.midi.panic()
             self._log("Panic: All Notes Off", "info")
         self.audio.stop_play()
@@ -1154,11 +1288,12 @@ class MainWindow(QMainWindow):
             return
         if not self._need_midi():
             return
-        if not self.audio.running:
+        vsti = s.source == "vsti"
+        if not vsti and not self.audio.running:
             self._log(tr("The audio input is not open — check the “Connection” tab."), "warn")
             self.tabs.setCurrentIndex(0)
             return
-        if s.sample_rate != self.audio.sr:
+        if not vsti and s.sample_rate != self.audio.sr:
             self._restart_audio()
         try:
             Path(s.output_dir).mkdir(parents=True, exist_ok=True)
@@ -1167,7 +1302,12 @@ class MainWindow(QMainWindow):
             return
         self.audio.stop_play()
         fx = HOST.process if HOST.active() else None
-        self.engine = SamplingEngine(s, self.audio, self.midi, jobs, self.results, self, fx=fx)
+        inst = None
+        if vsti:
+            inst = INST.inst
+            INST.live = False                     # the engine owns the plugin until it finishes
+            inst.set_offline(not s.vsti_realtime)
+        self.engine = SamplingEngine(s, self.audio, self.midi, jobs, self.results, self, fx=fx, instrument=inst)
         self.engine.progress.connect(self._on_progress)
         self.engine.sampleDone.connect(self._on_sample)
         self.engine.noteActive.connect(self.keyboard.set_active)
@@ -1179,6 +1319,9 @@ class MainWindow(QMainWindow):
         self._set_status(tr("Recording… {done} / {total}", done=0, total=len(jobs)))
         dest = instrument_dir(s, s.programs()[0]).parent if s.send_program else instrument_dir(s, None)
         self._log(tr("Start: {n} samples → {dest}", n=len(jobs), dest=dest), "info")
+        if vsti:
+            self._log(tr("Instrument: {name} ({mode}, {sr} Hz)", name=INST.name, sr=s.sample_rate,
+                         mode=tr("real-time rendering") if s.vsti_realtime else tr("offline rendering")), "info")
         if fx is not None:
             self._log(tr("Effects: {chain}", chain=HOST.summary()), "info")
         self.engine.start()
@@ -1201,6 +1344,7 @@ class MainWindow(QMainWindow):
             w.setEnabled(not on)
         self.keyboard.setEnabled(not on)
         self.fx_panel.set_running(on)
+        self.inst_panel.set_running(on)
         # devices cannot be changed while recording
         for w in (self.cb_api, self.cb_in, self.cb_chan, self.cb_sr, self.cb_midi, self.sp_mch, self.cb_lang):
             w.setEnabled(not on)
@@ -1216,6 +1360,9 @@ class MainWindow(QMainWindow):
         self.lbl_count.setText(tr("Samples: {n}", n=len(self.results)))
 
     def _on_finished(self, ok: bool):
+        if self.engine is not None and self.engine.inst is not None:
+            self.engine.inst.set_offline(False)
+        INST.live = True
         self._set_running(False)
         self.keyboard.set_active(-1)
         if ok:
@@ -1228,7 +1375,9 @@ class MainWindow(QMainWindow):
         if self.table.rowCount():
             self.table.selectRow(self.table.rowCount() - 1)
         self.engine = None
-        self._restart_audio() if not self.audio.running else None
+        if not self.audio.running and not self.audio.has_output:
+            self._restart_audio()
+        self._changed()
 
     # ==================================================================
     # sample table
@@ -1470,6 +1619,7 @@ class MainWindow(QMainWindow):
                                               "AutoSample preset (*.json)")
         if path:
             HOST.sync_states()
+            INST.sync_state()
             s = self.collect()
             s.save(path)
             self._log(tr("Preset saved: {path}", path=path), "ok")

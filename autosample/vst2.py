@@ -38,6 +38,7 @@ effGetParamName = 8
 effSetSampleRate, effSetBlockSize, effMainsChanged = 10, 11, 12
 effEditGetRect, effEditOpen, effEditClose, effEditIdle = 13, 14, 15, 19
 effGetChunk, effSetChunk = 23, 24
+effProcessEvents = 25
 effGetPlugCategory = 35
 effGetEffectName, effGetVendorString, effGetProductString = 45, 47, 48
 effCanDo = 51
@@ -60,6 +61,9 @@ amIOChanged = 13
 amSizeWindow = 15
 amGetSampleRate, amGetBlockSize = 16, 17
 amGetCurrentProcessLevel = 23
+kVstProcessLevelOffline = 4
+kVstMidiType = 1
+kVstTempoValid = 1 << 10
 amGetAutomationState = 24
 amGetVendorString, amGetProductString, amGetVendorVersion = 32, 33, 34
 amCanDo = 37
@@ -105,6 +109,34 @@ class ERect(Structure):
     _fields_ = [("top", c_int16), ("left", c_int16), ("bottom", c_int16), ("right", c_int16)]
 
 
+class VstMidiEvent(Structure):
+    _fields_ = [
+        ("type", c_int32), ("byteSize", c_int32), ("deltaFrames", c_int32), ("flags", c_int32),
+        ("noteLength", c_int32), ("noteOffset", c_int32), ("midiData", c_char * 4),
+        ("detune", c_char), ("noteOffVelocity", c_char), ("reserved1", c_char), ("reserved2", c_char),
+    ]
+
+
+def _vst_events(midi: list[tuple[int, bytes]], realtime: bool):
+    """A VstEvents block for effProcessEvents. The returned objects must stay alive until process() returns."""
+    n = len(midi)
+
+    class VstEvents(Structure):
+        _fields_ = [("numEvents", c_int32), ("reserved", intptr), ("events", c_void_p * max(2, n))]
+
+    evs = (VstMidiEvent * n)()
+    block = VstEvents(numEvents=n)
+    for i, (delta, data) in enumerate(midi):
+        e = evs[i]
+        e.type = kVstMidiType
+        e.byteSize = ctypes.sizeof(VstMidiEvent)
+        e.deltaFrames = int(delta)
+        e.flags = 1 if realtime else 0          # kVstMidiEventIsRealtime
+        e.midiData = bytes(data[:3]).ljust(4, b"\0")
+        block.events[i] = ctypes.addressof(e)
+    return block, evs
+
+
 class VstTimeInfo(Structure):
     _fields_ = [
         ("samplePos", c_double), ("sampleRate", c_double), ("nanoSeconds", c_double),
@@ -148,7 +180,7 @@ def _audio_master(effect, opcode, index, value, ptr, opt):
         if opcode == amGetLanguage:
             return 1
         if opcode == amGetCurrentProcessLevel:
-            return 0
+            return kVstProcessLevelOffline if plug is not None and plug.offline else 0
         if opcode == amGetAutomationState:
             return 1
         if opcode == amSizeWindow:
@@ -181,7 +213,9 @@ class Vst2Plugin:
         self.sr = float(sr)
         self.block = int(block)
         self.on_resize = None
-        self._time = VstTimeInfo(sampleRate=self.sr, tempo=120.0, timeSigNumerator=4, timeSigDenominator=4)
+        self.offline = False          # report offline processing (sample players then load synchronously)
+        self._time = VstTimeInfo(sampleRate=self.sr, tempo=120.0, timeSigNumerator=4, timeSigDenominator=4,
+                                 flags=kVstTempoValid)
         self._editor_open = False
         self._lib = _load_library(path)
         entry = None
@@ -303,6 +337,45 @@ class Vst2Plugin:
         else:
             y = np.repeat(out[:, :1], nch, axis=1)
         return np.ascontiguousarray(y, dtype=np.float32)
+
+    def render(self, midi: list[tuple[int, bytes]], nframes: int, sr: float, reset: bool = False,
+               realtime: bool = False) -> np.ndarray:
+        """Instrument rendering: feed MIDI events [(frame, bytes)] and return (nframes, outputs) float32.
+        State carries over between calls unless reset; events outside 0..nframes-1 are clamped."""
+        if float(sr) != self.sr:
+            self._suspend()
+            self._configure(sr, self.block)
+        if reset:
+            self._suspend()
+        self._resume()
+        ni, no = max(1, self.eff.numInputs), max(1, self.eff.numOutputs)
+        bs = self.block
+        src = np.zeros((ni, bs), np.float32)
+        dst = np.zeros((no, nframes + bs), np.float32)
+        in_ptrs = (POINTER(c_float) * ni)()
+        out_ptrs = (POINTER(c_float) * no)()
+        fptr = POINTER(c_float)
+        for c in range(ni):
+            in_ptrs[c] = cast(src[c].ctypes.data, fptr)
+        events = sorted(((min(max(0, int(f)), max(0, nframes - 1)), bytes(d)) for f, d in midi), key=lambda e: e[0])
+        k_ev = 0
+        for pos in range(0, nframes, bs):
+            k = min(bs, nframes - pos)
+            chunk = []
+            while k_ev < len(events) and events[k_ev][0] < pos + k:
+                chunk.append((events[k_ev][0] - pos, events[k_ev][1]))
+                k_ev += 1
+            keep = None
+            if chunk:
+                keep = _vst_events(chunk, realtime)
+                self.dispatch(effProcessEvents, 0, 0, ctypes.byref(keep[0]))
+            for c in range(no):
+                out_ptrs[c] = cast(dst[c, pos:].ctypes.data, fptr)
+            src.fill(0)
+            self._process(self._addr, in_ptrs, out_ptrs, k)
+            self._time.samplePos += k
+            del keep
+        return np.ascontiguousarray(dst[:, :nframes].T, dtype=np.float32)
 
     # ------------------------------------------------------------------
     def get_state(self) -> bytes:

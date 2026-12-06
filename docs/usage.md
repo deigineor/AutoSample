@@ -33,6 +33,21 @@ Then check the connection:
 2. The level meter should move. If it does not, check the audio cable, the synth's audio output and the MIDI channel.
 3. Press **Measure noise**. The app records 1.5 s of silence, shows the noise floor (RMS and peak) and sets the trim thresholds used later.
 
+## Sampling a VST instrument
+
+Instead of a hardware synth you can sample any VST3 or VST2 instrument (synth, sampler, drum machine). On the **Source** tab:
+
+1. Choose **VST instrument** and press **Choose…**. The list shows the instruments found by the plugin scan (the first scan starts by itself); **Browse for a file…** adds a plugin directly.
+2. Press **Interface…** to open the plugin's own window: pick a preset, tweak the sound. Click the on-screen keyboard (or **♪ Test note**) to hear it through the playback output selected on the **Connect** tab.
+3. Set up the notes, velocities, layers and timing on the **Record** tab as usual and press **●  Start recording**.
+
+AutoSample sends MIDI straight into the plugin on the channel set on the **Connect** tab and renders its output sample-accurately at the sample rate chosen there — no audio input, MIDI port or cables are needed, and the recording runs much faster than real time. Expression layers, swells and Program Change / Bank select work the same as with hardware. The effect chain and all processing apply to the rendered takes.
+
+- **Record in stereo** — off mixes the instrument down to mono.
+- **Render in real time** — for sample players that stream from disk (Kontakt and the like): turn it on if notes come out silent or cut short.
+- Between takes the app sends All Notes Off / All Sound Off and renders the pause between notes, so tails do not leak into the next take.
+- The instrument and its full state (the patch) are saved with the session and with presets.
+
 ## Recording settings
 
 On the **Record** tab:
