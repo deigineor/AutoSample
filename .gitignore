@@ -6,3 +6,7 @@ dist/
 .pytest_cache/
 .ruff_cache/
 *.AppImage
+
+# local builds copied next to the sources, PR drafts
+/AutoSample-*.exe
+/pr-link.txt

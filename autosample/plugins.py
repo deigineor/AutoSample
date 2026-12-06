@@ -42,6 +42,10 @@ class PluginInfo:
     load_path: str = ""      # path actually passed to the loader (inner binary of some VST3 bundles)
 
     @property
+    def is_instrument_like(self) -> bool:
+        return self.instrument or self.category.lower().split("|")[0] == "instrument"
+
+    @property
     def is_noise(self) -> bool:
         return bool(_NOISE_RE.search(f"{self.name} {self.category} {Path(self.path).stem}"))
 
@@ -285,6 +289,14 @@ class Catalog:
     def effects(self) -> list[PluginInfo]:
         return sorted((p for p in self.plugins.values() if not p.instrument),
                       key=lambda p: (p.name.lower(), p.format))
+
+    def instruments(self) -> list[PluginInfo]:
+        """Instruments, including VST3 synths that also declare an audio input (pedalboard then calls them effects)."""
+        return sorted((p for p in self.plugins.values() if p.is_instrument_like),
+                      key=lambda p: (p.name.lower(), p.format))
+
+    def all(self) -> list[PluginInfo]:
+        return sorted(self.plugins.values(), key=lambda p: (p.name.lower(), p.format))
 
     def failed(self) -> dict[str, str]:
         return {p: f["error"] for p, f in self.files.items() if f.get("error")}

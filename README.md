@@ -6,7 +6,7 @@
 [![CI](https://github.com/deigineor/AutoSample/actions/workflows/ci.yml/badge.svg)](https://github.com/deigineor/AutoSample/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/deigineor/AutoSample)](https://github.com/deigineor/AutoSample/releases/latest)
 
-Automatic sampling of hardware synthesizers: the app plays notes over MIDI, records the synth output through a sound card, processes the samples and saves a finished instrument.
+Automatic sampling of hardware synthesizers and VST instruments: the app plays notes over MIDI, records the synth output through a sound card (or renders a VST3 / VST2 instrument inside the app), processes the samples and saves a finished instrument.
 
 ## Downloads
 Ready-made builds are on the [Releases](https://github.com/deigineor/AutoSample/releases/latest) page:
@@ -36,6 +36,7 @@ Full guide: [docs/usage.md](docs/usage.md).
 - Detection of the real pitch, warning about synth transposition, root note from the real pitch
 - Input monitoring and listening through the same device (works with ASIO)
 - Batch recording of several programs (Program Change + Bank MSB/LSB) — each becomes a separate instrument
+- **VST instruments as the source** (VST3 / VST2 synths and samplers): MIDI goes straight into the plugin and its output is rendered sample-accurately, faster than real time; plugin window, on-screen keyboard plays it live, the plugin and its patch are saved in presets
 - **VST3 / VST2 effect chain** (noise reducers or anything else): plugin catalog with crash-safe scanning, plugin windows, live monitoring through the chain, settings saved in presets
 - Automatic trimming of silence at the start and end, fade in/out, DC removal
 - Normalization: each sample separately or the whole instrument (dynamics between layers are kept)

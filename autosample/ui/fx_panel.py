@@ -192,9 +192,10 @@ class _Vst3WindowAdopter:
 # plugin picker / catalog
 # ======================================================================
 class PluginPicker(QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, instruments: bool = False):
         super().__init__(parent)
-        self.setWindowTitle(tr("Add an effect plugin"))
+        self.instruments = instruments
+        self.setWindowTitle(tr("Choose a VST instrument") if instruments else tr("Add an effect plugin"))
         self.resize(820, 640)
         self.catalog = Catalog.load()
         self.chosen: PluginInfo | None = None
@@ -206,10 +207,15 @@ class PluginPicker(QDialog):
         self.ed_search.setPlaceholderText(tr("Search by name or vendor…"))
         self.ed_search.textChanged.connect(self._fill)
         self.cb_filter = QComboBox()
-        self.cb_filter.addItem(tr("Noise reduction"), "noise")
-        self.cb_filter.addItem(tr("All effects"), "all")
+        if instruments:
+            self.cb_filter.addItem(tr("All instruments"), "all")
+        else:
+            self.cb_filter.addItem(tr("Noise reduction"), "noise")
+            self.cb_filter.addItem(tr("All effects"), "all")
         self.cb_filter.addItem("VST3", "VST3")
         self.cb_filter.addItem("VST2", "VST2")
+        if instruments:
+            self.cb_filter.addItem(tr("All plugins (if yours is missing)"), "any")
         self.cb_filter.currentIndexChanged.connect(self._fill)
         top.addWidget(self.ed_search, 1)
         top.addWidget(self.cb_filter)
@@ -253,7 +259,7 @@ class PluginPicker(QDialog):
         self.b_browse = QPushButton(tr("Browse for a file…"))
         self.b_browse.setToolTip(tr("Add a .vst3 / .dll plugin directly, without scanning"))
         self.b_browse.clicked.connect(self._browse)
-        self.b_add = QPushButton(tr("Add to chain"), objectName="Primary")
+        self.b_add = QPushButton(tr("Choose") if instruments else tr("Add to chain"), objectName="Primary")
         self.b_add.clicked.connect(self._accept)
         b_cancel = QPushButton(tr("Cancel"))
         b_cancel.clicked.connect(self.reject)
@@ -268,7 +274,7 @@ class PluginPicker(QDialog):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll)
         if not self.catalog.files:
-            self.cb_filter.setCurrentIndex(1)
+            self.cb_filter.setCurrentIndex(0 if instruments else 1)
             QTimer.singleShot(0, lambda: self._scan(False))      # first use: scan right away
         self._fill()
 
@@ -278,7 +284,11 @@ class PluginPicker(QDialog):
         flt = self.cb_filter.currentData()
         self.tree.clear()
         n = 0
-        for p in self.catalog.effects():
+        if self.instruments:
+            pool = self.catalog.all() if flt == "any" else self.catalog.instruments()
+        else:
+            pool = self.catalog.effects()
+        for p in pool:
             if flt == "noise" and not p.is_noise:
                 continue
             if flt in ("VST2", "VST3") and p.format != flt:
@@ -292,12 +302,13 @@ class PluginPicker(QDialog):
             it.setToolTip(0, p.path)
             self.tree.addTopLevelItem(it)
             n += 1
-        total = len(self.catalog.effects())
+        total = len(pool)
         failed = len(self.catalog.failed())
         if not self.catalog.files:
             self.lbl.setText(tr("No plugins scanned yet."))
         else:
-            txt = tr("Shown: {n} of {total} effects.", n=n, total=total)
+            txt = (tr("Shown: {n} of {total} plugins.", n=n, total=total) if self.instruments
+                   else tr("Shown: {n} of {total} effects.", n=n, total=total))
             if failed:
                 txt += " " + tr("{n} file(s) could not be loaded (menu “…” → show).", n=failed)
             if flt == "noise":
@@ -377,7 +388,7 @@ class PluginPicker(QDialog):
             QMessageBox.warning(self, tr("Plugin"), tr("Could not load the plugin:\n{e}", e=e))
             return
         QApplication.restoreOverrideCursor()
-        found = [p for p in found if not p.instrument] or found
+        found = [p for p in found if p.is_instrument_like == self.instruments] or found
         for p in found:
             self.catalog.plugins[p.key] = p
         self.catalog.files[path] = {"mtime": os.path.getmtime(path)}
