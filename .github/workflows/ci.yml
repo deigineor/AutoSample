@@ -26,6 +26,9 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: requirements*.txt
+      - name: PortAudio for sounddevice (bundled in the wheel on Windows only)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libportaudio2
       - run: pip install -r requirements-dev.txt
       - run: ruff check .
       - run: pytest -q
